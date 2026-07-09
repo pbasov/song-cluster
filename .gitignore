@@ -1,0 +1,7 @@
+.env
+audio/
+results/
+__pycache__/
+*.pyc
+.DS_Store
+embeddings_cache/

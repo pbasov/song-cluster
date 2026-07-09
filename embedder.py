@@ -1,0 +1,166 @@
+"""MERT-based audio embedding pipeline."""
+
+import hashlib
+import pickle
+from pathlib import Path
+
+import librosa
+import numpy as np
+import torch
+from transformers import AutoModel, Wav2Vec2FeatureExtractor
+
+
+class MERTEmbedder:
+    """Embed audio files using MERT model."""
+
+    MODEL_NAME = "m-a-p/MERT-v1-330M"
+    SAMPLE_RATE = 24000
+    CHUNK_DURATION = 5.0  # seconds
+
+    def __init__(self, cache_dir: Path | str = "embeddings_cache", device: str | None = None):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        if device is None:
+            if torch.cuda.is_available():
+                device = "cuda"
+            elif torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                device = "cpu"
+        self.device = device
+
+        self.model = None
+        self.processor = None
+
+    def _load_model(self):
+        """Lazy-load the MERT model."""
+        if self.model is None:
+            print(f"Loading MERT model on {self.device}...")
+            self.processor = Wav2Vec2FeatureExtractor.from_pretrained(self.MODEL_NAME)
+            self.model = AutoModel.from_pretrained(self.MODEL_NAME, trust_remote_code=True)
+            self.model = self.model.to(self.device)
+            self.model.eval()
+            print("Model loaded.")
+
+    def _cache_key(self, audio_path: Path) -> str:
+        """Generate cache key from file path and modification time."""
+        stat = audio_path.stat()
+        key_str = f"{audio_path.resolve()}:{stat.st_mtime}:{stat.st_size}"
+        return hashlib.md5(key_str.encode()).hexdigest()
+
+    def _load_cached(self, cache_key: str) -> np.ndarray | None:
+        """Load embedding from cache if exists."""
+        cache_path = self.cache_dir / f"{cache_key}.pkl"
+        if cache_path.exists():
+            with open(cache_path, "rb") as f:
+                return pickle.load(f)
+        return None
+
+    def _save_cached(self, cache_key: str, embedding: np.ndarray):
+        """Save embedding to cache."""
+        cache_path = self.cache_dir / f"{cache_key}.pkl"
+        with open(cache_path, "wb") as f:
+            pickle.dump(embedding, f)
+
+    def load_audio(self, audio_path: Path) -> np.ndarray:
+        """Load audio file and convert to 24kHz mono."""
+        audio, sr = librosa.load(audio_path, sr=self.SAMPLE_RATE, mono=True)
+        return audio
+
+    def chunk_audio(self, audio: np.ndarray) -> list[np.ndarray]:
+        """Split audio into 5-second chunks (no overlap)."""
+        chunk_samples = int(self.CHUNK_DURATION * self.SAMPLE_RATE)
+        chunks = []
+        for start in range(0, len(audio), chunk_samples):
+            chunk = audio[start : start + chunk_samples]
+            # Only include chunks that are at least 1 second
+            if len(chunk) >= self.SAMPLE_RATE:
+                # Pad short final chunk if needed
+                if len(chunk) < chunk_samples:
+                    chunk = np.pad(chunk, (0, chunk_samples - len(chunk)))
+                chunks.append(chunk)
+        return chunks
+
+    def embed_chunk(self, chunk: np.ndarray) -> np.ndarray:
+        """Embed a single audio chunk using MERT."""
+        self._load_model()
+
+        # Process with feature extractor
+        inputs = self.processor(
+            chunk,
+            sampling_rate=self.SAMPLE_RATE,
+            return_tensors="pt",
+        )
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+        # Get all hidden states
+        with torch.no_grad():
+            outputs = self.model(**inputs, output_hidden_states=True)
+
+        # Stack all 25 hidden states: (25, batch, time, 1024)
+        hidden_states = torch.stack(outputs.hidden_states)
+
+        # Mean across all 25 layers: (batch, time, 1024)
+        layer_mean = hidden_states.mean(dim=0)
+
+        # Mean across time axis: (batch, 1024)
+        time_mean = layer_mean.mean(dim=1)
+
+        # Return as numpy: (1024,)
+        return time_mean.squeeze(0).cpu().numpy()
+
+    def embed_song(self, audio_path: Path, use_cache: bool = True) -> np.ndarray:
+        """Embed entire song, returning 1024-dim vector."""
+        audio_path = Path(audio_path)
+
+        # Check cache
+        if use_cache:
+            cache_key = self._cache_key(audio_path)
+            cached = self._load_cached(cache_key)
+            if cached is not None:
+                print(f"  [cached] {audio_path.name}")
+                return cached
+
+        print(f"  Embedding {audio_path.name}...")
+
+        # Load and chunk audio
+        audio = self.load_audio(audio_path)
+        chunks = self.chunk_audio(audio)
+
+        if not chunks:
+            raise ValueError(f"Audio too short: {audio_path}")
+
+        # Embed each chunk
+        chunk_embeddings = []
+        for i, chunk in enumerate(chunks):
+            emb = self.embed_chunk(chunk)
+            chunk_embeddings.append(emb)
+
+        # Mean-pool all chunks to get song embedding
+        song_embedding = np.mean(chunk_embeddings, axis=0)
+
+        # Cache result
+        if use_cache:
+            self._save_cached(cache_key, song_embedding)
+
+        return song_embedding
+
+    def embed_songs(self, audio_paths: list[Path], use_cache: bool = True) -> np.ndarray:
+        """Embed multiple songs, returning (n_songs, 1024) array."""
+        embeddings = []
+        for path in audio_paths:
+            emb = self.embed_song(path, use_cache=use_cache)
+            embeddings.append(emb)
+        return np.array(embeddings)
+
+
+if __name__ == "__main__":
+    # Test with a sample audio file if provided
+    import sys
+
+    if len(sys.argv) > 1:
+        embedder = MERTEmbedder()
+        for path in sys.argv[1:]:
+            emb = embedder.embed_song(Path(path))
+            print(f"{path}: shape={emb.shape}, norm={np.linalg.norm(emb):.4f}")
