@@ -78,10 +78,11 @@ def run_pipeline(
     songs_per_playlist: int = 10,
     audio_dir: Path = Path("audio"),
     visualize: bool = True,
+    layer: int = 9,
 ):
     """Run the full classification pipeline."""
     client = SubsonicClient()
-    embedder = MERTEmbedder()
+    embedder = MERTEmbedder(layer=layer)
 
     audio_dir.mkdir(parents=True, exist_ok=True)
 
@@ -122,9 +123,59 @@ def run_pipeline(
             results["predicted"],
             (playlist1_name, playlist2_name),
             output_path=output_path,
+            ari=results["ari"],
+            accuracy=results["accuracy"],
+            subtitle=f"MERT layer {layer} · n={len(labels)}",
         )
 
     return results
+
+
+def run_sweep(
+    playlist1_id: str,
+    playlist2_id: str,
+    playlist1_name: str,
+    playlist2_name: str,
+    songs_per_playlist: int,
+    audio_dir: Path,
+    layers=None,
+):
+    """Embed once (caching all layers), then evaluate every layer's ARI.
+
+    This is the payoff of not averaging layers: after the first pass populates
+    the cache, each layer is a cache hit, so the whole sweep is nearly free.
+    """
+    if layers is None:
+        layers = range(MERTEmbedder.NUM_LAYERS)
+
+    client = SubsonicClient()
+    audio_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[1/3] Fetching '{playlist1_name}'...")
+    dir1 = audio_dir / sanitize_filename(playlist1_name)
+    songs1 = download_playlist_songs(client, playlist1_id, songs_per_playlist, dir1)
+
+    print(f"\n[2/3] Fetching '{playlist2_name}'...")
+    dir2 = audio_dir / sanitize_filename(playlist2_name)
+    songs2 = download_playlist_songs(client, playlist2_id, songs_per_playlist, dir2)
+
+    all_paths = [path for path, _ in songs1] + [path for path, _ in songs2]
+    labels = np.array([0] * len(songs1) + [1] * len(songs2))
+
+    print("\n[3/3] Sweeping layers (first layer embeds, rest are cache hits)...")
+    embedder = MERTEmbedder()
+    scored = []
+    for layer in layers:
+        embedder.layer = layer
+        embeddings = embedder.embed_songs(all_paths)
+        res = evaluate_clustering(embeddings, labels, (playlist1_name, playlist2_name))
+        scored.append((layer, res["ari"], res["accuracy"]))
+        print(f"  layer {layer:2d}: ARI={res['ari']:+.3f}  acc={res['accuracy'] * 100:3.0f}%")
+
+    best = max(scored, key=lambda r: r[1])
+    print(f"\nBest layer by ARI: {best[0]} (ARI={best[1]:+.3f}, acc={best[2] * 100:.0f}%)")
+    print("Re-run without --sweep and with --layer <n> to visualize the winner.")
+    return scored
 
 
 def main():
@@ -143,6 +194,14 @@ def main():
     )
     parser.add_argument(
         "--no-viz", action="store_true", help="Skip t-SNE visualization"
+    )
+    parser.add_argument(
+        "--layer", type=int, default=9,
+        help="MERT hidden layer to use, 0-24 (default: 9, mid-stack)",
+    )
+    parser.add_argument(
+        "--sweep", action="store_true",
+        help="Embed once and report ARI for every layer (cheap; picks best layer)",
     )
     parser.add_argument(
         "--list", "-l", action="store_true", help="List available playlists and exit"
@@ -167,6 +226,18 @@ def main():
             client
         )
 
+    # Layer sweep mode: embed once, score every layer, pick the best
+    if args.sweep:
+        run_sweep(
+            playlist1_id=playlist1_id,
+            playlist2_id=playlist2_id,
+            playlist1_name=playlist1_name,
+            playlist2_name=playlist2_name,
+            songs_per_playlist=args.songs,
+            audio_dir=args.audio_dir,
+        )
+        return
+
     # Run pipeline
     run_pipeline(
         playlist1_id=playlist1_id,
@@ -176,6 +247,7 @@ def main():
         songs_per_playlist=args.songs,
         audio_dir=args.audio_dir,
         visualize=not args.no_viz,
+        layer=args.layer,
     )
 
 

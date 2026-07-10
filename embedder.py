@@ -16,10 +16,29 @@ class MERTEmbedder:
     MODEL_NAME = "m-a-p/MERT-v1-330M"
     SAMPLE_RATE = 24000
     CHUNK_DURATION = 5.0  # seconds
+    NUM_LAYERS = 25  # 1 CNN/embedding output + 24 transformer layers
+    # Bump when the chunking or time-pooling scheme changes, so cached vectors
+    # produced by an older scheme are not silently reused. Layer choice is NOT
+    # part of the cache key: we cache all 25 layers, so a layer sweep is a
+    # cache hit rather than 25x recompute.
+    POOLING_VERSION = "v2-alllayers-timemean"
 
-    def __init__(self, cache_dir: Path | str = "embeddings_cache", device: str | None = None):
+    def __init__(
+        self,
+        cache_dir: Path | str = "embeddings_cache",
+        device: str | None = None,
+        layer: int = 9,
+    ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        if not 0 <= layer < self.NUM_LAYERS:
+            raise ValueError(f"layer must be in [0, {self.NUM_LAYERS - 1}], got {layer}")
+        # Which MERT hidden layer to read. Mid-stack (~6-12) carries the most
+        # musical signal; layer 0 is raw acoustics/production, top layers drift
+        # toward the masked-prediction pretext task. Sweep this and let the eval
+        # metric pick — do NOT average across layers.
+        self.layer = layer
 
         if device is None:
             if torch.cuda.is_available():
@@ -44,9 +63,19 @@ class MERTEmbedder:
             print("Model loaded.")
 
     def _cache_key(self, audio_path: Path) -> str:
-        """Generate cache key from file path and modification time."""
+        """Cache key from file identity + embedding scheme.
+
+        Includes model, sample rate, chunk duration and pooling version so that
+        changing how embeddings are produced invalidates the cache. Layer is
+        deliberately excluded: we cache all 25 layer vectors, so switching
+        self.layer reuses the same cached forward pass.
+        """
         stat = audio_path.stat()
-        key_str = f"{audio_path.resolve()}:{stat.st_mtime}:{stat.st_size}"
+        key_str = (
+            f"{audio_path.resolve()}:{stat.st_mtime}:{stat.st_size}"
+            f":{self.MODEL_NAME}:{self.SAMPLE_RATE}:{self.CHUNK_DURATION}"
+            f":{self.POOLING_VERSION}"
+        )
         return hashlib.md5(key_str.encode()).hexdigest()
 
     def _load_cached(self, cache_key: str) -> np.ndarray | None:
@@ -82,8 +111,13 @@ class MERTEmbedder:
                 chunks.append(chunk)
         return chunks
 
-    def embed_chunk(self, chunk: np.ndarray) -> np.ndarray:
-        """Embed a single audio chunk using MERT."""
+    def _embed_chunk_all_layers(self, chunk: np.ndarray) -> np.ndarray:
+        """Embed a chunk, keeping every hidden layer: (25, 1024).
+
+        Time is mean-pooled within the ~5s chunk (fine: over 5s timbre/energy
+        are roughly stationary, and 5s is MERT's training context). Layers are
+        NOT averaged — the caller selects one via _select_layer.
+        """
         self._load_model()
 
         # Process with feature extractor
@@ -101,17 +135,36 @@ class MERTEmbedder:
         # Stack all 25 hidden states: (25, batch, time, 1024)
         hidden_states = torch.stack(outputs.hidden_states)
 
-        # Mean across all 25 layers: (batch, time, 1024)
-        layer_mean = hidden_states.mean(dim=0)
+        # Mean across time only: (25, batch, 1024) -> (25, 1024)
+        time_mean = hidden_states.mean(dim=2)
+        return time_mean.squeeze(1).cpu().numpy()
 
-        # Mean across time axis: (batch, 1024)
-        time_mean = layer_mean.mean(dim=1)
+    def _select_layer(self, all_layers: np.ndarray) -> np.ndarray:
+        """Pick self.layer from a (25, 1024) matrix and L2-normalize: (1024,).
 
-        # Return as numpy: (1024,)
-        return time_mean.squeeze(0).cpu().numpy()
+        L2 normalization is mandatory before any similarity/clustering: without
+        it, vector magnitude (which tracks loudness/energy, not musical vibe)
+        dominates Euclidean distance. Once normalized, cosine and Euclidean
+        rank neighbors identically.
+        """
+        vec = all_layers[self.layer]
+        return vec / (np.linalg.norm(vec) + 1e-8)
+
+    def embed_chunk(self, chunk: np.ndarray) -> np.ndarray:
+        """Embed a chunk to one L2-normalized vector for self.layer: (1024,)."""
+        return self._select_layer(self._embed_chunk_all_layers(chunk))
 
     def embed_song(self, audio_path: Path, use_cache: bool = True) -> np.ndarray:
-        """Embed entire song, returning 1024-dim vector."""
+        """Embed a whole song to one L2-normalized vector for self.layer: (1024,).
+
+        The cache stores the full (25, 1024) per-layer song matrix, so changing
+        self.layer and re-embedding is a cache hit — this is what makes a layer
+        sweep cheap.
+        """
+        return self._select_layer(self._embed_song_all_layers(audio_path, use_cache=use_cache))
+
+    def _embed_song_all_layers(self, audio_path: Path, use_cache: bool = True) -> np.ndarray:
+        """Layer-preserving song embedding: (25, 1024), unnormalized."""
         audio_path = Path(audio_path)
 
         # Check cache
@@ -131,20 +184,15 @@ class MERTEmbedder:
         if not chunks:
             raise ValueError(f"Audio too short: {audio_path}")
 
-        # Embed each chunk
-        chunk_embeddings = []
-        for i, chunk in enumerate(chunks):
-            emb = self.embed_chunk(chunk)
-            chunk_embeddings.append(emb)
+        # (n_chunks, 25, 1024) -> mean-pool over chunks -> (25, 1024)
+        chunk_embeddings = [self._embed_chunk_all_layers(chunk) for chunk in chunks]
+        song_layers = np.mean(chunk_embeddings, axis=0)
 
-        # Mean-pool all chunks to get song embedding
-        song_embedding = np.mean(chunk_embeddings, axis=0)
-
-        # Cache result
+        # Cache the full layer stack (not the selected layer)
         if use_cache:
-            self._save_cached(cache_key, song_embedding)
+            self._save_cached(cache_key, song_layers)
 
-        return song_embedding
+        return song_layers
 
     def embed_songs(self, audio_paths: list[Path], use_cache: bool = True) -> np.ndarray:
         """Embed multiple songs, returning (n_songs, 1024) array."""

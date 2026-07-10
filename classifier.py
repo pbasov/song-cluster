@@ -9,10 +9,20 @@ from sklearn.manifold import TSNE
 from sklearn.metrics import adjusted_rand_score
 
 
+def l2_normalize(embeddings: np.ndarray) -> np.ndarray:
+    """Row-wise L2 normalization. Idempotent on already-unit vectors.
+
+    Ensures clustering/geometry depends on direction (musical similarity), not
+    magnitude (loudness/energy). See Principle 1 in the design notes.
+    """
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    return embeddings / np.maximum(norms, 1e-8)
+
+
 def cluster_embeddings(embeddings: np.ndarray, k: int = 2) -> np.ndarray:
-    """Run K-means clustering on embeddings."""
+    """Run K-means clustering on embeddings (L2-normalized first)."""
     kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
-    return kmeans.fit_predict(embeddings)
+    return kmeans.fit_predict(l2_normalize(embeddings))
 
 
 def optimal_accuracy(predicted: np.ndarray, ground_truth: np.ndarray) -> tuple[int, int]:
@@ -91,14 +101,21 @@ def visualize_tsne(
     predicted: np.ndarray,
     playlist_names: tuple[str, str],
     output_path: Path | str = "results/tsne.png",
+    ari: float | None = None,
+    accuracy: float | None = None,
+    subtitle: str | None = None,
 ):
-    """Create t-SNE visualization and save to file."""
+    """Create t-SNE visualization and save to file.
+
+    If ari/accuracy are given they are rendered in the figure title so the plot
+    is self-contained. subtitle carries extra context (e.g. layer, n).
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Reduce to 2D
+    # Reduce to 2D (normalize first, same as clustering)
     tsne = TSNE(n_components=2, random_state=42, perplexity=min(5, len(embeddings) - 1))
-    coords = tsne.fit_transform(embeddings)
+    coords = tsne.fit_transform(l2_normalize(embeddings))
 
     # Create figure with two subplots
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
@@ -133,7 +150,20 @@ def visualize_tsne(
     ]
     ax2.legend(handles=legend_pred, loc="best")
 
-    plt.tight_layout()
+    # Self-contained title: playlists + optional layer/n context + metrics
+    title_bits = [f"{playlist_names[0]} vs {playlist_names[1]}"]
+    if subtitle:
+        title_bits.append(subtitle)
+    metric_bits = []
+    if ari is not None:
+        metric_bits.append(f"ARI = {ari:+.2f}")
+    if accuracy is not None:
+        metric_bits.append(f"accuracy = {accuracy * 100:.0f}%")
+    if metric_bits:
+        title_bits.append("   ".join(metric_bits))
+    fig.suptitle("      —      ".join(title_bits), fontsize=13, y=0.99)
+
+    plt.tight_layout(rect=(0, 0, 1, 0.95))
     plt.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close()
 

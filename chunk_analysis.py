@@ -8,7 +8,21 @@ from sklearn.cluster import KMeans
 from sklearn.manifold import TSNE
 from sklearn.metrics import adjusted_rand_score
 
+from classifier import l2_normalize
 from embedder import MERTEmbedder
+
+# Match whatever download_song actually wrote (source suffix / transcode),
+# not just .ogg. Globbing a single hardcoded extension silently found zero
+# files for mp3/flac libraries and then crashed on empty arrays.
+AUDIO_EXTS = ("*.mp3", "*.flac", "*.ogg", "*.m4a", "*.opus", "*.wav")
+
+
+def find_audio(directory: Path) -> list[Path]:
+    """Find audio files of any supported extension, sorted."""
+    files: list[Path] = []
+    for ext in AUDIO_EXTS:
+        files.extend(directory.glob(ext))
+    return sorted(files)
 
 
 def embed_songs_keep_chunks(embedder: MERTEmbedder, audio_paths: list[Path]) -> list[tuple[Path, list[np.ndarray]]]:
@@ -37,8 +51,8 @@ def run_chunk_analysis(
     """Run clustering on all chunks from two playlists."""
     embedder = MERTEmbedder()
 
-    songs1 = sorted(playlist1_dir.glob("*.ogg"))
-    songs2 = sorted(playlist2_dir.glob("*.ogg"))
+    songs1 = find_audio(playlist1_dir)
+    songs2 = find_audio(playlist2_dir)
 
     print(f"\nProcessing {playlist1_name} ({len(songs1)} songs)...")
     results1 = embed_songs_keep_chunks(embedder, songs1)
@@ -63,7 +77,9 @@ def run_chunk_analysis(
             chunk_labels.append(1)
             chunk_songs.append(path.stem)
 
-    all_chunks = np.array(all_chunks)
+    # embed_chunk already returns L2-normalized per-layer vectors; normalize
+    # again defensively so magnitude never drives distance (Principle 1).
+    all_chunks = l2_normalize(np.array(all_chunks))
     chunk_labels = np.array(chunk_labels)
 
     print(f"\nTotal chunks: {len(all_chunks)}")
@@ -96,7 +112,8 @@ def run_chunk_analysis(
 
     # t-SNE visualization
     print("\nRunning t-SNE (this may take a moment with many chunks)...")
-    tsne = TSNE(n_components=2, random_state=42, perplexity=30)
+    perplexity = min(30, max(1, len(all_chunks) - 1))
+    tsne = TSNE(n_components=2, random_state=42, perplexity=perplexity)
     coords = tsne.fit_transform(all_chunks)
 
     # Plot
@@ -124,7 +141,13 @@ def run_chunk_analysis(
         Patch(facecolor="#9b59b6", label="Cluster 1"),
     ])
 
-    plt.tight_layout()
+    fig.suptitle(
+        f"{playlist1_name} vs {playlist2_name} (chunk-level)      —      "
+        f"ARI = {ari:+.2f}   accuracy = {100 * correct / len(chunk_labels):.0f}%   "
+        f"n_chunks = {len(chunk_labels)}",
+        fontsize=13, y=0.99,
+    )
+    plt.tight_layout(rect=(0, 0, 1, 0.95))
 
     safe1 = playlist1_name.replace(" ", "_")
     safe2 = playlist2_name.replace(" ", "_")
