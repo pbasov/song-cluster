@@ -31,6 +31,8 @@ def download_playlist_songs(
     print(f"  Found {len(songs)} songs (limited to {limit})")
 
     downloaded = []
+    seen_names: set[str] = set()
+    skipped_dupes = 0
     for song in songs:
         song_id = song.get("id")
         title = song.get("title", song_id)
@@ -39,6 +41,13 @@ def download_playlist_songs(
         # Create safe filename
         safe_name = sanitize_filename(f"{artist} - {title}")
         suffix = song.get("suffix", "mp3")
+
+        # Skip duplicate playlist entries (same track listed twice), so a song
+        # never contributes two identical vectors to clustering/eval
+        if safe_name in seen_names:
+            skipped_dupes += 1
+            continue
+        seen_names.add(safe_name)
 
         # Check if already downloaded
         existing = list(output_dir.glob(f"{safe_name}.*"))
@@ -50,6 +59,9 @@ def download_playlist_songs(
         print(f"    Downloading: {safe_name}")
         path = client.download_song(song_id, output_dir, f"{safe_name}.{suffix}")
         downloaded.append((path, song))
+
+    if skipped_dupes:
+        print(f"    [deduped] skipped {skipped_dupes} duplicate playlist entries")
 
     return downloaded
 
@@ -160,14 +172,32 @@ def run_sweep(
     songs2 = download_playlist_songs(client, playlist2_id, songs_per_playlist, dir2)
 
     all_paths = [path for path, _ in songs1] + [path for path, _ in songs2]
-    labels = np.array([0] * len(songs1) + [1] * len(songs2))
+    all_labels = [0] * len(songs1) + [1] * len(songs2)
 
     print("\n[3/3] Sweeping layers (first layer embeds, rest are cache hits)...")
     embedder = MERTEmbedder()
+
+    # Pre-embed once with per-song error handling so one corrupt/short file
+    # can't abort the whole sweep. Failures are dropped from paths AND labels
+    # together to keep them aligned.
+    ok_paths: list[Path] = []
+    ok_labels: list[int] = []
+    for path, label in zip(all_paths, all_labels):
+        try:
+            embedder._embed_song_all_layers(path)
+        except Exception as e:
+            print(f"    [skip] {path.name}: {e}")
+            continue
+        ok_paths.append(path)
+        ok_labels.append(label)
+    labels = np.array(ok_labels)
+    if len(ok_paths) < len(all_paths):
+        print(f"  Embedded {len(ok_paths)}/{len(all_paths)} songs ({len(all_paths) - len(ok_paths)} skipped)")
+
     scored = []
     for layer in layers:
         embedder.layer = layer
-        embeddings = embedder.embed_songs(all_paths)
+        embeddings = embedder.embed_songs(ok_paths)
         res = evaluate_clustering(embeddings, labels, (playlist1_name, playlist2_name))
         scored.append((layer, res["ari"], res["accuracy"]))
         print(f"  layer {layer:2d}: ARI={res['ari']:+.3f}  acc={res['accuracy'] * 100:3.0f}%")
