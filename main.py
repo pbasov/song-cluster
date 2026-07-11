@@ -90,7 +90,7 @@ def run_pipeline(
     songs_per_playlist: int = 10,
     audio_dir: Path = Path("audio"),
     visualize: bool = True,
-    layer: int = 9,
+    layer: int = 23,
 ):
     """Run the full classification pipeline."""
     client = SubsonicClient()
@@ -226,8 +226,8 @@ def main():
         "--no-viz", action="store_true", help="Skip t-SNE visualization"
     )
     parser.add_argument(
-        "--layer", type=int, default=9,
-        help="MERT hidden layer to use, 0-24 (default: 9, mid-stack)",
+        "--layer", type=int, default=23,
+        help="MERT hidden layer to use, 0-24 (default: 23, best on Chill/Beat sweep; use --sweep to pick for your data)",
     )
     parser.add_argument(
         "--sweep", action="store_true",

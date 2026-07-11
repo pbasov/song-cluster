@@ -27,17 +27,20 @@ class MERTEmbedder:
         self,
         cache_dir: Path | str = "embeddings_cache",
         device: str | None = None,
-        layer: int = 9,
+        layer: int = 23,
     ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
         if not 0 <= layer < self.NUM_LAYERS:
             raise ValueError(f"layer must be in [0, {self.NUM_LAYERS - 1}], got {layer}")
-        # Which MERT hidden layer to read. Mid-stack (~6-12) carries the most
-        # musical signal; layer 0 is raw acoustics/production, top layers drift
-        # toward the masked-prediction pretext task. Sweep this and let the eval
-        # metric pick — do NOT average across layers.
+        # Which MERT hidden layer to read. Layer quality is TASK-DEPENDENT —
+        # sweep with the metric you'll actually use (--sweep) rather than
+        # trusting a heuristic. On this catalog (Chill vs Beat, n=155) layers
+        # 19-24 won under all three metrics (K-means ARI, kNN@5, triplet), with
+        # 22-23 the most stable pick; mid-stack layers still carry usable
+        # neighborhood signal. Do NOT average across layers — that buries the
+        # signal entirely (flat-mean scored ARI ~= 0 on the same data).
         self.layer = layer
 
         if device is None:
